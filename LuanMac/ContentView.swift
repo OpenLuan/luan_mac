@@ -150,15 +150,20 @@ struct ContentView: View {
     // MARK: - Metrics
 
     private var metricsRow: some View {
-        HStack(spacing: 16) {
-            metricPill("CPU", value: runner.cpuNow.map { String(format: "%.0f%%", $0) })
-            metricPill("Mem", value: runner.rssNowMB.map { formatMB($0) })
-            metricPill("Lua", value: runner.luaNowMB.map { formatMB($0) })
+        VStack(spacing: 6) {
+            HStack(spacing: 12) {
+                metricPill(L("native.metrics.cpu"), value: runner.cpuNow.map { String(format: "%.0f%%", $0) }, help: L("native.metrics.cpu.help"))
+                metricPill(L("native.metrics.footprint"), value: runner.footprintNowMB.map { formatMB($0) }, help: L("native.metrics.footprint.help"))
+            }
+            HStack(spacing: 12) {
+                metricPill(L("native.metrics.rss"), value: runner.rssNowMB.map { formatMB($0) }, help: L("native.metrics.rss.help"))
+                metricPill(L("native.metrics.lua"), value: runner.luaNowMB.map { formatMB($0) }, help: L("native.metrics.lua.help"))
+            }
         }
         .font(.system(size: 12, design: .monospaced))
     }
 
-    private func metricPill(_ label: String, value: String?) -> some View {
+    private func metricPill(_ label: String, value: String?, help: String) -> some View {
         HStack(spacing: 3) {
             Text(label).foregroundStyle(.tertiary)
             Text(value ?? "—")
@@ -171,12 +176,15 @@ struct ContentView: View {
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(Color(NSColor.controlBackgroundColor))
         )
+        .help(help)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(help)
     }
 
     private func formatMB(_ v: Double) -> String {
-        if v >= 1024 { return String(format: "%.1fG", v / 1024) }
-        if v >= 100  { return String(format: "%.0fM", v) }
-        return String(format: "%.1fM", v)
+        if v >= 1024 { return String(format: "%.1f GiB", v / 1024) }
+        if v >= 100  { return String(format: "%.0f MiB", v) }
+        return String(format: "%.1f MiB", v)
     }
 
     // MARK: - Action Button
@@ -222,7 +230,10 @@ struct ContentView: View {
 
             Button {
                 let path = runner.logPath.isEmpty ? (expandedRoot + "/luan.log") : runner.logPath
-                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                let paths = [path, runner.parentLogPath].filter {
+                    !$0.isEmpty && FileManager.default.fileExists(atPath: $0)
+                }
+                NSWorkspace.shared.activateFileViewerSelecting(paths.map { URL(fileURLWithPath: $0) })
             } label: {
                 Label(L("native.action.viewLog"), systemImage: "doc.text")
                     .font(.system(size: 12))

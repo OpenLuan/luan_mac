@@ -5,17 +5,18 @@
 #
 # Usage:
 #   ./scripts/run_cli_temp.sh                 # foreground, fixed tmp workspace, port 8081
-#   ./scripts/run_cli_temp.sh --bg            # background; DOCROOT/cli.pid + wait ready
+#   Bash tool: background=true, timeout_ms=0; logs/status belong to the caller.
 #   ./scripts/run_cli_temp.sh --port 19090
 #   LUAN_BIN=/path/to/luan ./scripts/run_cli_temp.sh
 #   ./scripts/run_cli_temp.sh --docroot /tmp/my-ws
 #
 # Default DOCROOT is fixed: ${TMPDIR:-/tmp}/luan-ws (reused across runs; not mktemp).
 #
-# Stop background:
-#   kill "$(cat "$DOCROOT/cli.pid")"
+# This script never forks a background service. The caller supervises the CLI.
+# cli.pid identifies the foreground exec process; durable app logs stay in DOCROOT.
 #
 set -euo pipefail
+ORIGINAL_ARGS=("$0" "$@")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -23,7 +24,6 @@ RUNTIME_DIR="${RUNTIME_DIR:-$PROJECT_ROOT/runtime}"
 
 PORT=8081
 HOST=127.0.0.1
-BG=0
 DEBUG=1
 # Constrained sandbox by default (no host bash / DOCROOT escape for root).
 # Opt in with --unrestricted or SANDBOX_UNRESTRICTED=1.
@@ -49,7 +49,7 @@ Usage: run_cli_temp.sh [options]
 
   --port <n>         HTTP port (default: 8081)
   --host <addr>      Bind address (default: 127.0.0.1)
-  --bg               Background (pid in $DOCROOT/cli.pid, wait until HTTP ready)
+  Backgrounding is managed by the caller (Bash background=true or terminal/CI).
   --no-debug         Do not pass --debug
   --unrestricted     Pass --sandbox-unrestricted (root may use bash / escape DOCROOT)
   --no-unrestricted  Keep constrained sandbox (default; explicit no-op for scripts)
@@ -69,7 +69,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --port) PORT="$2"; shift 2 ;;
         --host) HOST="$2"; shift 2 ;;
-        --bg) BG=1; shift ;;
+        --bg) echo "error: --bg was removed; run foreground via Bash background=true or your terminal/CI supervisor" >&2; exit 2 ;;
         --no-debug) DEBUG=0; shift ;;
         --unrestricted|--sandbox-unrestricted) SANDBOX_UNRESTRICTED=1; shift ;;
         --no-unrestricted) SANDBOX_UNRESTRICTED=0; shift ;;
@@ -132,7 +132,37 @@ fi
 if [ -z "$DOCROOT" ]; then
     DOCROOT="$DEFAULT_DOCROOT"
 fi
+
+reject_duplicate_start() {
+    if [ -f "$DOCROOT/cli.pid" ]; then
+        existing_pid="$(cat "$DOCROOT/cli.pid" 2>/dev/null || true)"
+        if [[ "$existing_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$existing_pid" 2>/dev/null; then
+            echo "error: document root already has a live process (pid $existing_pid); prepare first" >&2
+            return 1
+        fi
+    fi
+    if curl --silent --output /dev/null --connect-timeout 1 --max-time 2 "http://${HOST}:${PORT}/"; then
+        echo "error: port $PORT already serves HTTP; refusing to start another instance" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Reject an existing instance before creating the DOCROOT or touching its runtime.
+if ! reject_duplicate_start; then
+    exit 1
+fi
+
+# A kernel lock survives exec and is released automatically even on SIGKILL.
+# Re-enter with the same arguments while FD 9 holds it, then double-check.
 mkdir -p "$DOCROOT"
+if [ "${LUAN_START_LOCK_HELD:-0}" != "1" ] || [ ! -e /dev/fd/9 ]; then
+    exec python3 "$SCRIPT_DIR/with_start_lock.py" "$DOCROOT" "${ORIGINAL_ARGS[@]}"
+fi
+unset LUAN_START_LOCK_HELD
+if ! reject_duplicate_start; then
+    exit 1
+fi
 
 # Ensure DOCROOT/runtime points at this build output. A stale symlink may
 # still contain core.lua, so it must be recreated instead of being accepted.
@@ -195,35 +225,10 @@ done
 echo "  CMD:            $cmd_line"
 echo ""
 
-if [ "$BG" = "1" ]; then
-    "${run_cmd[@]}" >"$DOCROOT/cli.stdout" 2>"$DOCROOT/cli.stderr" &
-    echo $! >"$DOCROOT/cli.pid"
-    echo "started in background"
-    echo "  PID=$(cat "$DOCROOT/cli.pid")"
-    echo "  logs: $DOCROOT/cli.stdout / $DOCROOT/cli.stderr"
-    echo "  stop: kill \$(cat \"$DOCROOT/cli.pid\")"
-    for _ in $(seq 1 60); do
-        if ! kill -0 "$(cat "$DOCROOT/cli.pid")" 2>/dev/null; then
-            echo "error: process exited early; tail stderr:" >&2
-            tail -n 40 "$DOCROOT/cli.stderr" >&2 || true
-            exit 1
-        fi
-        code=$(curl -s -o /dev/null -w "%{http_code}" "http://${HOST}:${PORT}/" 2>/dev/null || echo 000)
-        if echo "$code" | grep -qE '^[2345]'; then
-            echo "  ready (HTTP $code)"
-            # machine-readable line for scripts
-            echo "DOCROOT=$DOCROOT"
-            echo "BASE_URL=http://${HOST}:${PORT}"
-            exit 0
-        fi
-        sleep 0.25
-    done
-    echo "warning: still starting; check logs under $DOCROOT" >&2
-    echo "DOCROOT=$DOCROOT"
-    echo "BASE_URL=http://${HOST}:${PORT}"
-    exit 0
-fi
-
-echo "foreground (Ctrl+C to stop). DOCROOT kept at: $DOCROOT"
-echo ""
+# The caller owns background supervision and stdout/stderr capture.
+# Keep the CLI PID for environment status and guarded restarts across tool calls.
+echo "$$" >"$DOCROOT/cli.pid"
+exec 9>&-
+echo "foreground (caller-managed). PID=$$ DOCROOT=$DOCROOT"
+echo "BASE_URL=http://${HOST}:${PORT}"
 exec "${run_cmd[@]}"

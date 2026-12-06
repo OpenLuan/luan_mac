@@ -2,6 +2,16 @@ import Foundation
 import Security
 import Darwin
 
+// Standalone builds share the app translations through a sibling bundle.
+// The app-embedded CLI uses Contents/Resources instead; no duplicate strings.
+private let cliLocalizationBundle: Bundle = {
+    let executable = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).standardizedFileURL
+    let sibling = executable.deletingLastPathComponent().appendingPathComponent("LuanLocalization.bundle")
+    if let bundle = Bundle(url: sibling) { return bundle }
+    let app = executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    return (app.pathExtension == "app" ? Bundle(url: app) : nil) ?? .main
+}()
+
 private var documentRootLockFD: Int32 = -1
 
 private enum DocumentRootLockResult {
@@ -196,6 +206,9 @@ func loadSavedConfig(documentRoot: String) -> [String: Any]? {
 
 // MARK: - Main
 
+// Set the native warning bundle before any bridge log file can be opened.
+LuanSetLocalizationBundle(cliLocalizationBundle)
+
 guard var config = parseArgs() else {
     exit(EXIT_FAILURE)
 }
@@ -219,6 +232,50 @@ case .alreadyRunning:
 case .failed(let message):
     fputs("!! cannot lock document root: \(message)\n", stderr)
     exit(74)
+}
+
+// Only the CLI writes/rotates luan.log; the GUI owns per-launch parent logs.
+// Retention is explicit: keep all evidence, never automatically delete it.
+// Warn at 512 MiB total log size or less than 256 MiB free disk space.
+let logDirectory = URL(fileURLWithPath: config.documentRoot)
+var retainedLogBytes: Int64 = 0
+if let logs = try? FileManager.default.contentsOfDirectory(at: logDirectory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
+    for url in logs where url.lastPathComponent == "luan.log" || (url.lastPathComponent.hasPrefix("luan-") && url.pathExtension == "log") {
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), values.isRegularFile == true {
+            retainedLogBytes += Int64(values.fileSize ?? 0)
+        }
+    }
+}
+let freeBytes = (try? FileManager.default.attributesOfFileSystem(forPath: config.documentRoot)[.systemFreeSize] as? NSNumber)?.int64Value
+if retainedLogBytes >= 512 * 1024 * 1024 || (freeBytes.map { $0 < 256 * 1024 * 1024 } ?? false) {
+    let format = NSLocalizedString("native.log.capacityWarning", bundle: cliLocalizationBundle,
+        value: "Log storage warning in %@: retained %.1f MiB, free %@ MiB. All logs are kept; archive or remove them manually after preserving evidence.", comment: "Log retention warning")
+    let message = String(format: format, config.documentRoot, Double(retainedLogBytes) / 1048576,
+        freeBytes.map { String(format: "%.1f", Double($0) / 1048576) }
+            ?? NSLocalizedString("native.common.unavailable", bundle: cliLocalizationBundle, value: "unavailable", comment: "Unavailable disk capacity"))
+    NSLog("%@", message)
+    fputs("!! \(message)\n", stderr)
+}
+// Preserve the previous process log only after acquiring the workspace lock.
+// Append on rotation failure: never truncate evidence from an abnormal exit.
+let previousLogURL = URL(fileURLWithPath: config.documentRoot).appendingPathComponent("luan.log")
+if FileManager.default.fileExists(atPath: previousLogURL.path) {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    formatter.dateFormat = "yyyyMMdd'T'HHmmssSSS'Z'"
+    let archiveName = "luan-\(formatter.string(from: Date()))-\(UUID().uuidString).log"
+    let archiveURL = previousLogURL.deletingLastPathComponent().appendingPathComponent(archiveName)
+    do {
+        try FileManager.default.moveItem(at: previousLogURL, to: archiveURL)
+        fputs("[LuanMac lifecycle] previous-log archived=\(archiveName) pid=\(ProcessInfo.processInfo.processIdentifier)\n", stderr)
+    } catch {
+        let format = NSLocalizedString("native.log.archiveFailed", bundle: cliLocalizationBundle,
+            value: "Cannot archive previous luan.log; preserving and appending: %@", comment: "Archive failure")
+        let message = String(format: format, error.localizedDescription)
+        NSLog("%@", message)
+        fputs("!! \(message)\n", stderr)
+    }
 }
 
 // Merge with .luanmac.json (CLI args override saved values). Environment

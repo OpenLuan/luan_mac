@@ -1,6 +1,10 @@
 #import "LuaBridge.h"
 
 #import <pthread.h>
+#import <errno.h>
+#import <stdint.h>
+#import <string.h>
+#import <time.h>
 #import <fcntl.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
@@ -48,6 +52,12 @@ extern _Atomic size_t lua_mem_total;
 
 // MARK: - print 重定向: 加时间戳后追加到日志文件
 
+static NSBundle *g_localizationBundle = nil;
+
+void LuanSetLocalizationBundle(NSBundle *bundle) {
+    g_localizationBundle = bundle;
+}
+
 static FILE *g_logFile = NULL;
 static BOOL g_logToStderr = NO;
 
@@ -55,39 +65,56 @@ void LuanSetLogToStderr(BOOL enabled) {
     g_logToStderr = enabled;
 }
 
-void LuanOpenLogFile(NSString *documentRoot) {
-    if (g_logFile) { fclose(g_logFile); g_logFile = NULL; }
-    NSString *logPath = [documentRoot stringByAppendingPathComponent:@"luan.log"];
-    // 每次启动丢弃旧日志, 避免日志无限增长
-    g_logFile = fopen([logPath fileSystemRepresentation], "w");
-    if (g_logFile) {
-        int fd = fileno(g_logFile);
-        int flags = fcntl(fd, F_GETFD);
-        if (flags >= 0) {
-            (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-        }
-    }
+static NSString *g_logPath = nil;
+static BOOL g_logWarningEmitted = NO;
+
+// Use the system log, not the failed file or a possibly blocked parent pipe.
+static void luan_log_failure(int errorNumber) {
+    if (g_logWarningEmitted) return;
+    g_logWarningEmitted = YES;
+    NSString *format = NSLocalizedStringWithDefaultValue(@"native.log.writeFailed", nil,
+        g_localizationBundle ?: [NSBundle mainBundle], @"Cannot write log %@: %@. Diagnostics may be incomplete; check disk space and permissions.", @"Log write failure");
+    NSLog(@"%@", [NSString stringWithFormat:format, g_logPath ?: @"luan.log",
+        [NSString stringWithUTF8String:strerror(errorNumber ?: EIO)]]);
 }
 
 void LuanCloseLogFile(void) {
-    if (g_logFile) { fclose(g_logFile); g_logFile = NULL; }
+    if (g_logFile) {
+        FILE *file = g_logFile;
+        g_logFile = NULL;
+        if (fclose(file) != 0) luan_log_failure(errno);
+    }
+}
+
+void LuanOpenLogFile(NSString *documentRoot) {
+    LuanCloseLogFile();
+    g_logPath = [documentRoot stringByAppendingPathComponent:@"luan.log"];
+    g_logWarningEmitted = NO;
+    // Only the CLI archives this file, while holding the workspace lock.
+    g_logFile = fopen([g_logPath fileSystemRepresentation], "a");
+    if (!g_logFile) { luan_log_failure(errno); return; }
+    int fd = fileno(g_logFile);
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) luan_log_failure(errno);
+}
+
+static void luan_write_log(NSString *msg) {
+    if (!g_logFile) return;
+    if (fputs([msg UTF8String], g_logFile) == EOF || fflush(g_logFile) != 0) {
+        luan_log_failure(errno);
+        clearerr(g_logFile);
+    }
 }
 
 void LuanLogWrite(NSString *msg) {
     NSLog(@"%@", msg);
-    if (g_logFile) {
-        fputs([msg UTF8String], g_logFile);
-        fflush(g_logFile);
-    }
+    luan_write_log(msg);
 }
 
-// Always surface bridge diagnostics: outputHandler (app UI) + log file + stderr when CLI.
+// Always surface bridge diagnostics through the file and CLI/system log.
 static void luan_emit(NSString *msg) {
     if (!msg) return;
-    if (g_logFile) {
-        fputs([msg UTF8String], g_logFile);
-        fflush(g_logFile);
-    }
+    luan_write_log(msg);
     if (g_logToStderr) {
         fprintf(stderr, "%s", [msg UTF8String]);
         fflush(stderr);
@@ -436,8 +463,18 @@ static int luan_process_metrics(lua_State *L) {
     lua_newtable(L);
     lua_pushinteger(L, (lua_Integer)[LuaBridge currentLuaMemKB]);
     lua_setfield(L, -2, "lua_memory_kb");
-    lua_pushinteger(L, (lua_Integer)[LuaBridge currentRSSBytes]);
+    // Read both memory counters from the same kernel snapshot. Never substitute
+    // RSS for physical footprint when the latter is unavailable.
+    task_vm_info_data_t vmInfo = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO,
+                                 (task_info_t)&vmInfo, &count);
+    BOOL hasRSS = kr == KERN_SUCCESS && count >= TASK_VM_INFO_REV0_COUNT;
+    BOOL hasFootprint = kr == KERN_SUCCESS && count >= TASK_VM_INFO_REV1_COUNT;
+    lua_pushinteger(L, hasRSS ? (lua_Integer)vmInfo.resident_size : -1);
     lua_setfield(L, -2, "rss_bytes");
+    lua_pushinteger(L, hasFootprint ? (lua_Integer)vmInfo.phys_footprint : -1);
+    lua_setfield(L, -2, "physical_footprint_bytes");
     lua_pushnumber(L, [LuaBridge currentCPUPercent]);
     lua_setfield(L, -2, "cpu_percent");
     return 1;
@@ -452,13 +489,14 @@ static int luan_process_metrics(lua_State *L) {
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO,
                                  (task_info_t)&vmInfo, &count);
-    if (kr != KERN_SUCCESS) return 0;
-    return (size_t)vmInfo.phys_footprint;
+    if (kr != KERN_SUCCESS) return SIZE_MAX;
+    // Resident size is RSS; phys_footprint is a different accounting metric.
+    return (size_t)vmInfo.resident_size;
 }
 
 + (double)currentCPUPercent {
-    // 累计 CPU 时间(us) = 已退出线程 (task.user/system) + 当前线程 (thread_info.user/system).
-    // 用相邻两次采样的 (cpu_time, wall_time) 差值算百分比. 第一次只填基线, 返回 0.
+    // Sample cumulative CPU time against a monotonic clock. The first sample
+    // establishes a baseline; failed/incomplete samples return -1 (unavailable).
     static uint64_t prev_cpu_us = 0;
     static uint64_t prev_wall_us = 0;
 
@@ -466,32 +504,48 @@ static int luan_process_metrics(lua_State *L) {
     mach_msg_type_number_t tcount = TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_BASIC_INFO,
                   (task_info_t)&tinfo, &tcount) != KERN_SUCCESS) {
-        return 0.0;
+        prev_cpu_us = 0;
+        prev_wall_us = 0;
+        return -1.0;
     }
     uint64_t cpu_us = (uint64_t)tinfo.user_time.seconds * 1000000 + tinfo.user_time.microseconds
                     + (uint64_t)tinfo.system_time.seconds * 1000000 + tinfo.system_time.microseconds;
 
     thread_array_t threads;
     mach_msg_type_number_t tnum = 0;
-    if (task_threads(mach_task_self(), &threads, &tnum) == KERN_SUCCESS) {
-        for (mach_msg_type_number_t i = 0; i < tnum; i++) {
-            thread_basic_info_data_t thi;
-            mach_msg_type_number_t thc = THREAD_BASIC_INFO_COUNT;
-            if (thread_info(threads[i], THREAD_BASIC_INFO,
-                            (thread_info_t)&thi, &thc) != KERN_SUCCESS) continue;
-            if (thi.flags & TH_FLAGS_IDLE) continue;
-            cpu_us += (uint64_t)thi.user_time.seconds * 1000000 + thi.user_time.microseconds
-                    + (uint64_t)thi.system_time.seconds * 1000000 + thi.system_time.microseconds;
-            mach_port_deallocate(mach_task_self(), threads[i]);
-        }
-        vm_deallocate(mach_task_self(), (vm_address_t)threads, tnum * sizeof(thread_t));
+    if (task_threads(mach_task_self(), &threads, &tnum) != KERN_SUCCESS) {
+        prev_cpu_us = 0;
+        prev_wall_us = 0;
+        return -1.0;
+    }
+    BOOL complete = YES;
+    for (mach_msg_type_number_t i = 0; i < tnum; i++) {
+        thread_basic_info_data_t thi;
+        mach_msg_type_number_t thc = THREAD_BASIC_INFO_COUNT;
+        kern_return_t kr = thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&thi, &thc);
+        mach_port_deallocate(mach_task_self(), threads[i]);
+        if (kr != KERN_SUCCESS) { complete = NO; continue; }
+        if (thi.flags & TH_FLAGS_IDLE) continue;
+        cpu_us += (uint64_t)thi.user_time.seconds * 1000000 + thi.user_time.microseconds
+                + (uint64_t)thi.system_time.seconds * 1000000 + thi.system_time.microseconds;
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, tnum * sizeof(thread_t));
+    if (!complete) {
+        prev_cpu_us = 0;
+        prev_wall_us = 0;
+        return -1.0;
     }
 
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    uint64_t wall_us = (uint64_t)now.tv_sec * 1000000 + now.tv_usec;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        prev_cpu_us = 0;
+        prev_wall_us = 0;
+        return -1.0;
+    }
+    uint64_t wall_us = (uint64_t)now.tv_sec * 1000000 + (uint64_t)now.tv_nsec / 1000;
 
-    double pct = 0.0;
+    // The baseline or an invalid interval is unavailable, not measured idle CPU.
+    double pct = -1.0;
     if (prev_wall_us != 0 && wall_us > prev_wall_us && cpu_us >= prev_cpu_us) {
         double dcpu = (double)(cpu_us - prev_cpu_us);
         double dwall = (double)(wall_us - prev_wall_us);

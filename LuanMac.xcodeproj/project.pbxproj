@@ -1336,7 +1336,8 @@
 			buildConfigurationList = D457D59EA4E24A9CF21181D7 /* Build configuration list for PBXNativeTarget "luan" */;
 			buildPhases = (
 				C6D00B99E4909BB088BD2F36 /* Sources */,
-				B0A58D8E47DE12FE5B3D474E /* Resources */,
+                B0A58D8E47DE12FE5B3D474E /* Resources */,
+                A17C1199E89F400F91E00001 /* Copy CLI localization */,
 				77894599242923F7810C520B /* Frameworks */,
 			);
 			buildRules = (
@@ -1435,7 +1436,18 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		53169E94CF36F977C1F2DC9A /* Copy luan CLI and runtime resources */ = {
+        A17C1199E89F400F91E00001 /* Copy CLI localization */ = {
+            isa = PBXShellScriptBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            inputPaths = ("$(SRCROOT)/LuanCLI/LocalizationInfo.plist", "$(SRCROOT)/LuanMac/en.lproj/Localizable.strings", "$(SRCROOT)/LuanMac/zh-Hans.lproj/Localizable.strings");
+            outputPaths = ("$(BUILT_PRODUCTS_DIR)/LuanLocalization.bundle/Info.plist", "$(BUILT_PRODUCTS_DIR)/LuanLocalization.bundle/en.lproj/Localizable.strings", "$(BUILT_PRODUCTS_DIR)/LuanLocalization.bundle/zh-Hans.lproj/Localizable.strings");
+            name = "Copy CLI localization";
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/sh;
+            shellScript = "set -eu\nmkdir -p \"${BUILT_PRODUCTS_DIR}/LuanLocalization.bundle\"\ncp \"${SRCROOT}/LuanCLI/LocalizationInfo.plist\" \"${BUILT_PRODUCTS_DIR}/LuanLocalization.bundle/Info.plist\"\nfor lang in en zh-Hans; do\n  dest=\"${BUILT_PRODUCTS_DIR}/LuanLocalization.bundle/${lang}.lproj\"\n  mkdir -p \"$dest\"\n  cp \"${SRCROOT}/LuanMac/${lang}.lproj/Localizable.strings\" \"$dest/Localizable.strings\"\ndone\n";
+        };
+        53169E94CF36F977C1F2DC9A /* Copy luan CLI and runtime resources */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
 			files = (

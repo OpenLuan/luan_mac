@@ -249,6 +249,8 @@ targets:
     deploymentTarget: "14.0"
     sources:
       - path: LuanCLI
+        excludes:
+          - LocalizationInfo.plist
       # Luan-owned native file scanner; do not add this to luafan2/fan.so.
       - path: luan/native/file_scan.c
         compilerFlags: -w
@@ -307,6 +309,25 @@ targets:
         embed: false
       - framework: Frameworks/libcurl-impersonate.xcframework
         embed: false
+    postBuildScripts:
+      - name: Copy CLI localization
+        inputFiles:
+          - $(SRCROOT)/LuanCLI/LocalizationInfo.plist
+          - $(SRCROOT)/LuanMac/en.lproj/Localizable.strings
+          - $(SRCROOT)/LuanMac/zh-Hans.lproj/Localizable.strings
+        outputFiles:
+          - $(BUILT_PRODUCTS_DIR)/LuanLocalization.bundle/Info.plist
+          - $(BUILT_PRODUCTS_DIR)/LuanLocalization.bundle/en.lproj/Localizable.strings
+          - $(BUILT_PRODUCTS_DIR)/LuanLocalization.bundle/zh-Hans.lproj/Localizable.strings
+        script: |
+          set -eu
+          mkdir -p "${BUILT_PRODUCTS_DIR}/LuanLocalization.bundle"
+          cp "${SRCROOT}/LuanCLI/LocalizationInfo.plist" "${BUILT_PRODUCTS_DIR}/LuanLocalization.bundle/Info.plist"
+          for lang in en zh-Hans; do
+            dest="${BUILT_PRODUCTS_DIR}/LuanLocalization.bundle/${lang}.lproj"
+            mkdir -p "$dest"
+            cp "${SRCROOT}/LuanMac/${lang}.lproj/Localizable.strings" "$dest/Localizable.strings"
+          done
     # The standalone luan binary uses the embedded impersonate dylib through
     # the same @rpath layout as the app bundle.
     settings:

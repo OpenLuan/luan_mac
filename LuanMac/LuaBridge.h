@@ -19,17 +19,18 @@ NS_ASSUME_NONNULL_BEGIN
 // Returns StateData->count for the current Lua state (0 if not running).
 - (int)refCount;
 
-// Process-wide metrics. Safe to call from any thread.
-// luaMemKB returns 0 when no bridge is running.
-// rssBytes returns the current process resident footprint.
-// cpuPercent returns whole-process CPU usage averaged since the previous call;
-// the first call seeds the baseline and returns 0.
+// Process-wide metrics. Lua memory is the allocator's currently used memory.
+// RSS is resident size, not macOS physical-footprint accounting; failure returns SIZE_MAX.
+// CPU usage is averaged since the previous call; the first/failed sample returns -1.
+// CPU sampling maintains a baseline and is intended for the serialized status poller.
 + (size_t)currentLuaMemKB;
 + (size_t)currentRSSBytes;
 + (double)currentCPUPercent;
 
 @end
 
+// Configure once before starting the bridge; CLI and native warnings share resources.
+void LuanSetLocalizationBundle(NSBundle *bundle);
 void LuanSetLogToStderr(BOOL enabled);
 void LuanOpenLogFile(NSString *documentRoot);
 void LuanCloseLogFile(void);

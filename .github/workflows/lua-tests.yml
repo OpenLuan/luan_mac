@@ -27,6 +27,19 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Verify startup guards and native child output handling
+        timeout-minutes: 2
+        run: |
+          bash scripts/test_run_cli_temp.sh
+          bash scripts/test_ready_test_app.sh
+          bash scripts/test_child_output.sh
+          bash scripts/test_cli_localization.sh
+          mkdir -p build-startup
+          cc -std=c11 -pthread -DNDEBUG -Wall -Wextra -Werror \
+            lua-apple/luafan2/tests/fixtures/popen_startup_test.c \
+            -o build-startup/popen-startup
+          build-startup/popen-startup
+
       - name: Build xcframework dependencies
         run: bash scripts/build_xcframeworks.sh macos
 
@@ -71,7 +84,10 @@ jobs:
           RESET_TEST_DOCROOT: 1
           LUAN_TEST_ENV: 1
         run: |
-          bash scripts/start_test_app.sh > artifacts/lua-http-app.log 2>&1
+          bash scripts/start_test_app.sh prepare > artifacts/lua-http-app.log 2>&1
+          # CI owns the foreground service; the generic script no longer detaches.
+          nohup bash scripts/start_test_app.sh run >> artifacts/lua-http-app.log 2>&1 < /dev/null &
+          bash scripts/start_test_app.sh ready >> artifacts/lua-http-app.log 2>&1
 
       - name: Prepare file scanner symlink fixture
         run: |
@@ -104,6 +120,18 @@ jobs:
           curl --silent --show-error --max-time 5 \
             -X POST -H 'Content-Type: application/json; charset=utf-8' \
             -d '{}' "$BASE_URL/_test/exit" || true
+          pid_file="${{ runner.temp }}/luan-http-ws/cli.pid"
+          pid="$(cat "$pid_file" 2>/dev/null || true)"
+          for attempt in $(seq 1 80); do
+            if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+            echo 'Test service did not exit after graceful shutdown' >&2
+            exit 1
+          fi
 
       - name: Upload Lua test report
         if: always()
