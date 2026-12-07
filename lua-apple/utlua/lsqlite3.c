@@ -2364,7 +2364,14 @@ static const luaL_Reg dbbulib[] = {
     {NULL, NULL}
 };
 
+/* Library-wide allocation count; does not open a DB or reset counters. */
+static int lsqlite_memory_used(lua_State *L) {
+    lua_pushnumber(L, (lua_Number)sqlite3_memory_used());
+    return 1;
+}
+
 static const luaL_Reg sqlitelib[] = {
+    {"memory_used",     lsqlite_memory_used     },
     {"lversion",        lsqlite_lversion        },
     {"version",         lsqlite_version         },
     {"complete",        lsqlite_complete        },
