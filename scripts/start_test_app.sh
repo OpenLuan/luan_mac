@@ -41,7 +41,13 @@ import sys
 raw, project, runtime = sys.argv[1:]
 parts = raw.split(os.sep)
 target = os.path.realpath(raw)
-protected = [os.path.realpath(path) for path in (project, runtime, os.path.expanduser('~'))]
+protected = [os.path.realpath(path) for path in (project, os.path.expanduser('~'))]
+# A fresh runtime may intentionally be inside the disposable document root.
+# Existing runtime aliases must still protect the source tree they resolve to.
+if os.path.lexists(runtime):
+    resolved_runtime = os.path.realpath(runtime)
+    if os.path.commonpath((target, resolved_runtime)) != target:
+        protected.append(resolved_runtime)
 unsafe = not os.path.isabs(raw) or any(part in ('.', '..', 'qa') for part in parts)
 unsafe = unsafe or 'qa' in target.split(os.sep) or target == os.sep or os.path.islink(raw)
 for path in protected:
