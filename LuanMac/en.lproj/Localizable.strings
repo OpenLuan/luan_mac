@@ -56,3 +56,10 @@
 "native.metrics.footprint.help" = "Physical Footprint: memory charged to the service process by macOS, including compressed memory. This is not an exact count of live objects. Memory values use MiB/GiB.";
 "native.metrics.rss.help" = "RSS: resident memory of the service process, which may include allocator-retained free pages. RSS is not Physical Footprint or a count of live allocations. Memory values use MiB/GiB.";
 "native.metrics.lua.help" = "Memory currently in use by the service's Lua allocator. Excludes freed pages retained by the allocator and other native allocations. Memory values use MiB/GiB.";
+
+"native.chrome.unreachable" = "Chrome DevTools endpoint unreachable";
+"native.chrome.noExecutable" = "Chrome executable not found";
+"native.chrome.invalidTarget" = "invalid CDP target";
+"native.chrome.cdpFailed" = "CDP request failed";
+"native.chrome.wsFailed" = "CDP WebSocket failed";
+"native.chrome.timeout" = "CDP command timed out";

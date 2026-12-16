@@ -56,3 +56,10 @@
 "native.metrics.footprint.help" = "Physical Footprint：macOS 计入服务进程的内存占用，包含压缩内存；不等同于活跃对象的精确大小。内存单位为 MiB/GiB。";
 "native.metrics.rss.help" = "RSS：服务进程的驻留内存，可能包含分配器保留的已释放空闲页；不等同于 Physical Footprint 或仍在使用的分配总量。内存单位为 MiB/GiB。";
 "native.metrics.lua.help" = "服务进程的 Lua 分配器当前仍在使用的内存，不包含已释放但分配器保留的页面及其他原生内存分配。内存单位为 MiB/GiB。";
+
+"native.chrome.unreachable" = "无法连接 Chrome DevTools 端点";
+"native.chrome.noExecutable" = "未找到 Chrome 可执行文件";
+"native.chrome.invalidTarget" = "无效的 CDP 目标";
+"native.chrome.cdpFailed" = "CDP 请求失败";
+"native.chrome.wsFailed" = "CDP WebSocket 连接失败";
+"native.chrome.timeout" = "CDP 命令超时";

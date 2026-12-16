@@ -29,7 +29,6 @@ final class NativeChromeMCP: ObservableObject {
 
     private var listener: NWListener?
     private var chromeProcess: Process?
-    private var nextWSID = 0
     private let browserWS = BrowserWSPool()
     /// Bearer token required on every MCP request (ephemeral, per app session).
     private var token: String = ""
@@ -120,6 +119,14 @@ final class NativeChromeMCP: ObservableObject {
     func stop(killChrome: Bool = true) {
         listener?.cancel()
         listener = nil
+        for entry in incoming.values {
+            entry.1.cancel()
+            entry.0.cancel()
+        }
+        incoming.removeAll()
+        if killChrome {
+            Task { await browserWS.close() }
+        }
         isRunning = false
         currentPort = 0
         if killChrome {
@@ -190,27 +197,47 @@ final class NativeChromeMCP: ObservableObject {
 
     // MARK: - HTTP plumbing
 
+    private var incoming: [UUID: (NWConnection, Task<Void, Never>)] = [:]
+    static let maximumIncomingConnections = 32
+    static let requestReadTimeout: Double = 10
+
     private func accept(_ conn: NWConnection) {
-        var buffer = Data()
+        guard incoming.count < Self.maximumIncomingConnections else {
+            conn.cancel()
+            return
+        }
+        let id = UUID()
+        var parser = HTTPParser()
+        let deadline = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(Self.requestReadTimeout * 1_000_000_000)) }
+            catch { return }
+            guard let self, let entry = self.incoming.removeValue(forKey: id) else { return }
+            entry.0.cancel()
+        }
+        incoming[id] = (conn, deadline)
+        func finish() {
+            incoming.removeValue(forKey: id)?.1.cancel()
+        }
         func pump() {
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
                 Task { @MainActor in
-                    guard let self else { return }
-                    if let data, !data.isEmpty {
-                        buffer.append(data)
-                        self.log("receive \(data.count) bytes, buffer=\(buffer.count)")
+                    guard let self else { conn.cancel(); return }
+                    guard self.incoming[id] != nil else { conn.cancel(); return }
+                    switch parser.append(data ?? Data(), token: self.token) {
+                    case .request(let request):
+                        finish()
+                        self.process(conn, request)
+                    case .reject(let status):
+                        finish()
+                        self.reply(conn, status: status, body: nil)
+                    case .incomplete:
+                        if error != nil || isComplete {
+                            finish()
+                            conn.cancel()
+                        } else {
+                            pump()
+                        }
                     }
-                    if let req = Self.parseHTTP(buffer) {
-                        self.log("parsed request: \(req.method) content-length=\(req.headers["content-length"] ?? "?") body=\(req.body.count)")
-                        self.process(conn, req)
-                        return
-                    }
-                    self.log("parseHTTP nil, buffer=\(buffer.count) complete=\(isComplete) err=\(error != nil)")
-                    if error != nil || isComplete {
-                        conn.cancel()
-                        return
-                    }
-                    pump()
                 }
             }
         }
@@ -252,37 +279,75 @@ final class NativeChromeMCP: ObservableObject {
         conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
     }
 
-    private struct HTTPRequest {
+    struct HTTPRequest {
         let method: String
         let headers: [String: String]
         let body: Data
     }
 
-    private static func parseHTTP(_ data: Data) -> HTTPRequest? {
-        guard let headerEnd = data.range(of: Data("\r\n\r\n".utf8)),
-              let headerStr = String(data: data[..<headerEnd.lowerBound], encoding: .utf8)
-        else { return nil }
-        var lines = headerStr.components(separatedBy: "\r\n")
-        guard let first = lines.first else { return nil }
-        let parts = first.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-        lines.removeFirst()
-        var headers: [String: String] = [:]
-        for line in lines {
-            if let idx = line.firstIndex(of: ":") {
-                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
-            }
+    /// Incremental, bounded parser. Authenticate once headers are complete,
+    /// before accepting the body. This endpoint does not support pipelining.
+    struct HTTPParser {
+        static let maximumHeaderBytes = 64 * 1024
+        static let maximumBodyBytes = 8 * 1024 * 1024
+        enum Result {
+            case incomplete, reject(Int), request(HTTPRequest)
         }
-        let bodyLen = Int(headers["content-length"] ?? "") ?? 0
-        let bodyStart = headerEnd.upperBound
-        guard data.count >= bodyStart + bodyLen else { return nil }
-        return HTTPRequest(
-            method: String(parts[0]),
-            headers: headers,
-            body: data.subdata(in: bodyStart..<(bodyStart + bodyLen))
-        )
+        private var buffer = Data()
+        private var head: (method: String, headers: [String: String], length: Int)?
+        private var terminal = false
+        var bufferedBytes: Int { buffer.count }
+
+        private mutating func reject(_ status: Int) -> Result {
+            terminal = true
+            buffer.removeAll(keepingCapacity: false)
+            head = nil
+            return .reject(status)
+        }
+
+        mutating func append(_ data: Data, token: String) -> Result {
+            guard !terminal else { return .reject(400) }
+            let limit = head == nil ? Self.maximumHeaderBytes + Self.maximumBodyBytes
+                                    : Self.maximumBodyBytes
+            guard data.count <= limit - buffer.count else { return reject(413) }
+            buffer.append(data)
+            if head == nil {
+                guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+                    return buffer.count > Self.maximumHeaderBytes ? reject(431) : .incomplete
+                }
+                guard end.upperBound <= Self.maximumHeaderBytes else { return reject(431) }
+                guard let text = String(data: buffer[..<end.lowerBound], encoding: .utf8) else {
+                    return reject(400)
+                }
+                let lines = text.components(separatedBy: "\r\n")
+                let parts = (lines.first ?? "").split(separator: " ")
+                guard parts.count == 3, parts[2] == "HTTP/1.1" else { return reject(400) }
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    guard let colon = line.firstIndex(of: ":") else { return reject(400) }
+                    let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    guard !key.isEmpty, headers[key] == nil else { return reject(400) }
+                    headers[key] = value
+                }
+                guard parts[0] == "POST" else { return reject(405) }
+                guard !token.isEmpty, headers["authorization"] == "Bearer \(token)" else { return reject(401) }
+                guard headers["transfer-encoding"] == nil,
+                      let rawLength = headers["content-length"], !rawLength.isEmpty,
+                      rawLength.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return reject(400) }
+                guard let length = Int(rawLength), length <= Self.maximumBodyBytes else { return reject(413) }
+                head = (String(parts[0]), headers, length)
+                buffer.removeSubrange(..<end.upperBound)
+            }
+            guard let head else { return reject(400) }
+            guard buffer.count <= head.length else { return reject(400) }
+            guard buffer.count == head.length else { return .incomplete }
+            let request = HTTPRequest(method: head.method, headers: head.headers, body: buffer)
+            buffer = Data()
+            self.head = nil
+            terminal = true
+            return .request(request)
+        }
     }
 
     private static func reason(_ status: Int) -> String {
@@ -292,6 +357,8 @@ final class NativeChromeMCP: ObservableObject {
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
         case 405: return "Method Not Allowed"
+        case 413: return "Payload Too Large"
+        case 431: return "Request Header Fields Too Large"
         default: return "Error"
         }
     }
@@ -431,97 +498,181 @@ final class NativeChromeMCP: ObservableObject {
         case unreachable, noExecutable, invalidTarget, cdpFailed, wsFailed, timeout, cdpError(String)
         var errorDescription: String? {
             switch self {
-            case .unreachable: return "Chrome DevTools endpoint unreachable"
-            case .noExecutable: return "Chrome executable not found"
-            case .invalidTarget: return "invalid CDP target"
-            case .cdpFailed: return "CDP request failed"
-            case .wsFailed: return "CDP WebSocket failed"
-            case .timeout: return "CDP command timed out"
+            case .unreachable: return NSLocalizedString("native.chrome.unreachable", value: "Chrome DevTools endpoint unreachable", comment: "CDP transport error")
+            case .noExecutable: return NSLocalizedString("native.chrome.noExecutable", value: "Chrome executable not found", comment: "CDP transport error")
+            case .invalidTarget: return NSLocalizedString("native.chrome.invalidTarget", value: "invalid CDP target", comment: "CDP transport error")
+            case .cdpFailed: return NSLocalizedString("native.chrome.cdpFailed", value: "CDP request failed", comment: "CDP transport error")
+            case .wsFailed: return NSLocalizedString("native.chrome.wsFailed", value: "CDP WebSocket failed", comment: "CDP transport error")
+            case .timeout: return NSLocalizedString("native.chrome.timeout", value: "CDP command timed out", comment: "CDP transport error")
             case .cdpError(let m): return m
             }
         }
     }
 
-    /// Serial CDP command runner over a PERSISTENT browser-level WebSocket.
-    /// A per-call connection would break flat `Target.attachToTarget` sessions:
-    /// a session id only exists on the connection that created it. Keeping one
-    /// long-lived browser connection lets `set_proxy` / `query_proxy` do
-    /// attach -> evaluate with the same sessionId across tool calls. Commands
-    /// are serialized by the actor; a command timeout drops the connection
-    /// because a cancelled receive may consume a later command's reply.
-    private actor BrowserWSPool {
-        private var task: URLSessionWebSocketTask?
+    /// One continuous reader owns each browser socket, including while idle.
+    /// Replies are dispatched by ID; events are discarded without retaining history.
+    actor BrowserWSPool {
+        struct Connection {
+            let send: (Data) async throws -> Void
+            let receive: () async throws -> Data
+            let close: () -> Void
+        }
+
+        private struct Pending {
+            let continuation: CheckedContinuation<[String: Any], Error>
+            let deadline: Task<Void, Never>
+            var sender: Task<Void, Never>?
+        }
+
+        private let connect: (String) throws -> Connection
+        private var connection: Connection?
+        private var reader: Task<Void, Never>?
+        private var generation = UUID()
         private var wsURL = ""
         private var nextID = 0
+        private var pending: [Int: Pending] = [:]
+        static let maximumMessageBytes = 64 * 1024 * 1024
+        static let maximumPendingCommands = 64
+
+        init(connect: @escaping (String) throws -> Connection = BrowserWSPool.open) {
+            self.connect = connect
+        }
+
+        deinit {
+            reader?.cancel()
+            connection?.close()
+        }
+        private static func open(_ wsURL: String) throws -> Connection {
+            guard let url = URL(string: wsURL),
+                  ["ws", "wss"].contains(url.scheme?.lowercased() ?? "") else {
+                throw ChromeError.invalidTarget
+            }
+            let socket = URLSession.shared.webSocketTask(with: url)
+            socket.maximumMessageSize = maximumMessageBytes
+            socket.resume()
+            return Connection(send: { data in
+                try await socket.send(.string(String(decoding: data, as: UTF8.self)))
+            }, receive: {
+                switch try await socket.receive() {
+                case .string(let text): return Data(text.utf8)
+                case .data(let data): return data
+                @unknown default: throw ChromeError.wsFailed
+                }
+            }, close: { socket.cancel(with: .goingAway, reason: nil) })
+        }
+
+        func close() {
+            drop(ChromeError.wsFailed)
+        }
+
+        private func drop(_ error: Error) {
+            generation = UUID()
+            reader?.cancel()
+            reader = nil
+            connection?.close()
+            connection = nil
+            wsURL = ""
+            let waiting = pending
+            pending.removeAll()
+            for entry in waiting.values {
+                entry.deadline.cancel()
+                entry.sender?.cancel()
+                entry.continuation.resume(throwing: error)
+            }
+        }
+
+        private func received(_ data: Data, generation: UUID) {
+            guard self.generation == generation else { return }
+            guard data.count <= Self.maximumMessageBytes else {
+                drop(ChromeError.wsFailed)
+                return
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let id = obj["id"] as? Int,
+                  let entry = pending.removeValue(forKey: id) else { return }
+            entry.deadline.cancel()
+            if let error = obj["error"] as? [String: Any] {
+                entry.continuation.resume(throwing: ChromeError.cdpError(
+                    (error["message"] as? String) ?? "CDP error"))
+            } else {
+                entry.continuation.resume(returning: (obj["result"] as? [String: Any]) ?? [:])
+            }
+        }
+
+        private func sendFailed(_ id: Int, generation: UUID) {
+            guard self.generation == generation, pending[id] != nil else { return }
+            drop(ChromeError.wsFailed)
+        }
+
+        private func failed(_ generation: UUID) {
+            guard self.generation == generation else { return }
+            drop(ChromeError.wsFailed)
+        }
+
+        private func expired(_ id: Int, generation: UUID) {
+            guard self.generation == generation, pending[id] != nil else { return }
+            // A timed-out command may have changed CDP session state. Reconnect
+            // rather than let its late response or session leak into later calls.
+            drop(ChromeError.timeout)
+        }
+
+        private func cancelled(_ id: Int, generation: UUID) {
+            guard self.generation == generation, pending[id] != nil else { return }
+            drop(CancellationError())
+        }
 
         func run(wsURL: String, method: String, params: [String: Any],
                  sessionId: String?, timeout: Double = 20) async throws -> [String: Any] {
-            let reusing = (task != nil && self.wsURL == wsURL)
-            print("[NativeChromeMCP] BrowserWSPool.run method=\(method) sid=\(sessionId ?? "-") reusing=\(reusing)")
-            if task == nil || self.wsURL != wsURL {
-                task?.cancel(with: .goingAway, reason: nil)
-                guard let url = URL(string: wsURL) else { throw NativeChromeMCP.ChromeError.invalidTarget }
-                print("[NativeChromeMCP] BrowserWSPool new connection (old wsURL=\(self.wsURL))")
-                let t = URLSession.shared.webSocketTask(with: url)
-                t.resume()
-                task = t
+            let clock = ContinuousClock()
+            guard timeout.isFinite, timeout > 0, timeout <= 3600 else { throw ChromeError.timeout }
+            let deadline = clock.now.advanced(by: .seconds(timeout))
+            try Task.checkCancellation()
+            guard pending.count < Self.maximumPendingCommands else { throw ChromeError.wsFailed }
+            if connection == nil || self.wsURL != wsURL {
+                drop(ChromeError.wsFailed)
+                let newConnection = try connect(wsURL)
+                connection = newConnection
                 self.wsURL = wsURL
+                let currentGeneration = generation
+                reader = Task { [weak self] in
+                    do {
+                        while !Task.isCancelled {
+                            let data = try await newConnection.receive()
+                            await self?.received(data, generation: currentGeneration)
+                        }
+                    } catch {
+                        await self?.failed(currentGeneration)
+                    }
+                }
             }
-            guard let task else { throw NativeChromeMCP.ChromeError.wsFailed }
-
+            guard let connection else { throw ChromeError.wsFailed }
             nextID += 1
             let id = nextID
+            let currentGeneration = generation
             var payload: [String: Any] = ["id": id, "method": method, "params": params]
             if let sessionId, !sessionId.isEmpty { payload["sessionId"] = sessionId }
             let data = try JSONSerialization.data(withJSONObject: payload)
-            do {
-                if let text = String(data: data, encoding: .utf8) {
-                    try await task.send(.string(text))
-                } else {
-                    try await task.send(.data(data))
-                }
-            } catch {
-                print("[NativeChromeMCP] BrowserWSPool send error, dropping connection: \(error)")
-                task.cancel(with: .goingAway, reason: nil)
-                self.task = nil
-                throw NativeChromeMCP.ChromeError.wsFailed
+            guard clock.now < deadline else {
+                drop(ChromeError.timeout)
+                throw ChromeError.timeout
             }
-
-            while true {
-                let message: URLSessionWebSocketTask.Message
-                do {
-                    message = try await NativeChromeMCP.withTimeout(seconds: timeout) {
-                        try await task.receive()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let timer = Task { [weak self] in
+                        do {
+                            try await clock.sleep(until: deadline)
+                            await self?.expired(id, generation: currentGeneration)
+                        } catch { /* Cancelled after response or disconnect. */ }
                     }
-                } catch is NativeChromeMCP.ChromeError {
-                    // A timed-out receive may still be pending underneath the
-                    // task-group cancellation. Do not reuse this WebSocket:
-                    // a later receive could consume the old command's reply.
-                    print("[NativeChromeMCP] BrowserWSPool command timeout, dropping connection")
-                    task.cancel(with: .goingAway, reason: nil)
-                    self.task = nil
-                    self.wsURL = ""
-                    throw NativeChromeMCP.ChromeError.timeout
-                } catch {
-                    // transport error — drop the connection so the next call reconnects
-                    print("[NativeChromeMCP] BrowserWSPool transport error, dropping connection: \(error)")
-                    task.cancel(with: .goingAway, reason: nil)
-                    self.task = nil
-                    throw NativeChromeMCP.ChromeError.wsFailed
+                    pending[id] = Pending(continuation: continuation, deadline: timer)
+                    pending[id]?.sender = Task { [weak self] in
+                        do { try await connection.send(data) }
+                        catch { await self?.sendFailed(id, generation: currentGeneration) }
+                    }
+                    if Task.isCancelled { cancelled(id, generation: currentGeneration) }
                 }
-                let d: Data
-                switch message {
-                case .string(let s): d = Data(s.utf8)
-                case .data(let raw): d = raw
-                @unknown default: continue
-                }
-                guard let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                      let rid = obj["id"] as? Int, rid == id
-                else { continue }
-                if let err = obj["error"] as? [String: Any] {
-                    throw NativeChromeMCP.ChromeError.cdpError((err["message"] as? String) ?? "CDP error")
-                }
-                return (obj["result"] as? [String: Any]) ?? [:]
+            } onCancel: {
+                Task { await self.cancelled(id, generation: currentGeneration) }
             }
         }
     }
@@ -586,6 +737,114 @@ final class NativeChromeMCP: ObservableObject {
         let url: String
     }
 
+    nonisolated static let maximumCDPHTTPResponseBytes = 8 * 1024 * 1024
+
+    /// Delegate-based accumulation enforces limits before copying each chunk.
+    /// A lock arbitrates completion, timeout and transport cancellation exactly once.
+    private final class HTTPReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var response: URLResponse?
+        private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        private var finished = false
+        private var timer: Task<Void, Never>?
+
+        func installTimer(_ timer: Task<Void, Never>) {
+            lock.lock()
+            if finished { lock.unlock(); timer.cancel() }
+            else { self.timer = timer; lock.unlock() }
+        }
+
+        func install(_ continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+
+        func finish(_ error: Error?) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            let continuation = continuation
+            self.continuation = nil
+            let result = data
+            data = Data()
+            let response = response
+            self.response = nil
+            let timer = timer
+            self.timer = nil
+            lock.unlock()
+            timer?.cancel()
+            if let error { continuation?.resume(throwing: error) }
+            else if let response { continuation?.resume(returning: (result, response)) }
+            else { continuation?.resume(throwing: ChromeError.cdpFailed) }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            lock.lock()
+            let allowed = !finished && response.expectedContentLength <= Int64(maximumCDPHTTPResponseBytes)
+            if allowed { self.response = response }
+            lock.unlock()
+            completionHandler(allowed ? .allow : .cancel)
+            if !allowed { finish(ChromeError.cdpFailed); session.invalidateAndCancel() }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            guard chunk.count <= maximumCDPHTTPResponseBytes - data.count else {
+                lock.unlock()
+                finish(ChromeError.cdpFailed)
+                session.invalidateAndCancel()
+                return
+            }
+            data.append(chunk)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            finish(error)
+        }
+    }
+
+    static func boundedHTTP(_ request: URLRequest,
+                            configuration: URLSessionConfiguration = .ephemeral) async throws -> (Data, URLResponse) {
+        let reader = HTTPReader()
+        let session = URLSession(configuration: configuration, delegate: reader, delegateQueue: nil)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(request.timeoutInterval))
+        defer { session.invalidateAndCancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                reader.install(continuation)
+                let timer = Task {
+                    do { try await clock.sleep(until: deadline) }
+                    catch { return }
+                    reader.finish(ChromeError.timeout)
+                    session.invalidateAndCancel()
+                }
+                let task = session.dataTask(with: request)
+                reader.installTimer(timer)
+                if Task.isCancelled {
+                    reader.finish(CancellationError())
+                    timer.cancel()
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            reader.finish(CancellationError())
+            session.invalidateAndCancel()
+        }
+    }
+
     private func cdpCreatePage(_ url: String) async throws -> CreatedPage {
         var comps = URLComponents(url: debugEndpoint, resolvingAgainstBaseURL: false)!
         comps.path = "/json/new"
@@ -593,7 +852,7 @@ final class NativeChromeMCP: ObservableObject {
         var req = URLRequest(url: comps.url!)
         req.httpMethod = "PUT"
         req.timeoutInterval = 10
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await Self.boundedHTTP(req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = obj["id"] as? String
@@ -602,7 +861,9 @@ final class NativeChromeMCP: ObservableObject {
     }
 
     private func cdpGet(_ path: String) async throws -> Any {
-        let (data, resp) = try await URLSession.shared.data(from: debugEndpoint.appendingPathComponent(path))
+        var req = URLRequest(url: debugEndpoint.appendingPathComponent(path))
+        req.timeoutInterval = 10
+        let (data, resp) = try await Self.boundedHTTP(req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { throw ChromeError.unreachable }
         return try JSONSerialization.jsonObject(with: data)
     }
@@ -611,7 +872,7 @@ final class NativeChromeMCP: ObservableObject {
         var req = URLRequest(url: debugEndpoint.appendingPathComponent(path))
         req.httpMethod = "PUT"
         req.timeoutInterval = 10
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await Self.boundedHTTP(req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { throw ChromeError.cdpFailed }
         return try JSONSerialization.jsonObject(with: data)
     }
@@ -634,7 +895,7 @@ final class NativeChromeMCP: ObservableObject {
         var req = URLRequest(url: url)
         req.httpMethod = method.uppercased()
         req.timeoutInterval = 15
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await Self.boundedHTTP(req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { throw ChromeError.cdpFailed }
         return try JSONSerialization.jsonObject(with: data)
     }
@@ -654,59 +915,18 @@ final class NativeChromeMCP: ObservableObject {
     /// receive for robustness.
     private func wsCommand(wsURL: String, method: String, params: [String: Any],
                            sessionId: String? = nil) async throws -> [String: Any] {
-        guard let url = URL(string: wsURL) else { throw ChromeError.invalidTarget }
-        let task = URLSession.shared.webSocketTask(with: url)
-        task.resume()
-        defer { task.cancel(with: .goingAway, reason: nil) }
-
-        nextWSID += 1
-        let id = nextWSID
-        var payload: [String: Any] = ["id": id, "method": method, "params": params]
-        if let sessionId, !sessionId.isEmpty {
-            payload["sessionId"] = sessionId
-        }
-        let data = try JSONSerialization.data(withJSONObject: payload)
-        if let text = String(data: data, encoding: .utf8) {
-            try await task.send(.string(text))
-        } else {
-            try await task.send(.data(data))
-        }
-
-        while true {
-            let message: URLSessionWebSocketTask.Message
-            do { message = try await Self.withTimeout(seconds: 20) { try await task.receive() } }
-            catch { throw ChromeError.wsFailed }
-            let d: Data
-            switch message {
-            case .string(let s): d = Data(s.utf8)
-            case .data(let raw): d = raw
-            @unknown default: continue
-            }
-            guard let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  let rid = obj["id"] as? Int, rid == id
-            else { continue }
-            if let err = obj["error"] as? [String: Any] {
-                throw ChromeError.cdpError((err["message"] as? String) ?? "CDP error")
-            }
-            return (obj["result"] as? [String: Any]) ?? [:]
+        let pool = BrowserWSPool()
+        do {
+            let result = try await pool.run(wsURL: wsURL, method: method, params: params,
+                                            sessionId: sessionId)
+            await pool.close()
+            return result
+        } catch {
+            await pool.close()
+            throw error
         }
     }
 
-    /// Race `body` against a deadline; throws `ChromeError.timeout` if the
-    /// deadline fires first (WebSocket receive has no built-in timeout).
-    private static func withTimeout<T: Sendable>(seconds: Double,
-                                                 _ body: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await body() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw ChromeError.timeout
-            }
-            guard let first = try await group.next() else { throw ChromeError.timeout }
-            group.cancelAll()
-            return first
-        }
-    }
 
     private func originOf(_ urlString: String) -> String {
         guard let u = URL(string: urlString), let scheme = u.scheme, let host = u.host else {
