@@ -421,7 +421,8 @@ final class NativeChromeMCP: ObservableObject {
                             "id": ["type": "string", "description": "targetId"],
                             "method": ["type": "string", "description": "CDP method, e.g. Page.captureScreenshot"],
                             "params": ["type": "object", "description": "CDP method params"],
-                            "sessionId": ["type": "string", "description": "optional flat session id from Target.attachToTarget(flatten=true)"]],
+                            "sessionId": ["type": "string", "description": "persistent connection routing session id"],
+                            "cdpSessionId": ["type": "string", "description": "CDP top-level session id"]],
                          "required": ["id", "method"]]],
         ["name": "browser_command",
          "description": "Send an arbitrary CDP command to the browser target (Target.*, Extensions.*, ...).",
@@ -429,7 +430,8 @@ final class NativeChromeMCP: ObservableObject {
                          "properties": [
                             "method": ["type": "string", "description": "CDP method, e.g. Target.createTarget"],
                             "params": ["type": "object", "description": "CDP method params"],
-                            "sessionId": ["type": "string", "description": "optional flat session id from Target.attachToTarget(flatten=true)"]],
+                            "sessionId": ["type": "string", "description": "persistent connection routing session id"],
+                            "cdpSessionId": ["type": "string", "description": "CDP top-level session id"]],
                          "required": ["method"]]],
         ["name": "http_command",
          "description": "Call a Chrome DevTools HTTP endpoint: GET /json/version, GET /json/list, PUT /json/new?url=..., PUT /json/activate/{id}, PUT /json/close/{id}.",
@@ -454,7 +456,9 @@ final class NativeChromeMCP: ObservableObject {
                 }
                 let params = (arguments["params"] as? [String: Any]) ?? [:]
                 let sessionId = arguments["sessionId"] as? String
-                let r = try await wsCommand(wsURL: ws, method: method, params: params, sessionId: sessionId)
+                let cdpSessionId = arguments["cdpSessionId"] as? String
+                let r = try await wsCommand(wsURL: ws, method: method, params: params,
+                                            sessionId: sessionId, cdpSessionId: cdpSessionId)
                 return toolResult(r)
             case "browser_command":
                 try await ensureChrome()
@@ -464,7 +468,9 @@ final class NativeChromeMCP: ObservableObject {
                 let ws = try await browserWSURL()
                 let params = (arguments["params"] as? [String: Any]) ?? [:]
                 let sessionId = arguments["sessionId"] as? String
-                let r = try await browserWS.run(wsURL: ws, method: method, params: params, sessionId: sessionId)
+                let cdpSessionId = arguments["cdpSessionId"] as? String
+                let r = try await browserWS.run(wsURL: ws, method: method, params: params,
+                                                 sessionId: sessionId, cdpSessionId: cdpSessionId)
                 return toolResult(r)
             case "http_command":
                 try await ensureChrome()
@@ -622,7 +628,7 @@ final class NativeChromeMCP: ObservableObject {
         }
 
         func run(wsURL: String, method: String, params: [String: Any],
-                 sessionId: String?, timeout: Double = 20) async throws -> [String: Any] {
+                 sessionId: String?, cdpSessionId: String? = nil, timeout: Double = 20) async throws -> [String: Any] {
             let clock = ContinuousClock()
             guard timeout.isFinite, timeout > 0, timeout <= 3600 else { throw ChromeError.timeout }
             let deadline = clock.now.advanced(by: .seconds(timeout))
@@ -650,7 +656,7 @@ final class NativeChromeMCP: ObservableObject {
             let id = nextID
             let currentGeneration = generation
             var payload: [String: Any] = ["id": id, "method": method, "params": params]
-            if let sessionId, !sessionId.isEmpty { payload["sessionId"] = sessionId }
+            if let cdpSessionId, !cdpSessionId.isEmpty { payload["sessionId"] = cdpSessionId }
             let data = try JSONSerialization.data(withJSONObject: payload)
             guard clock.now < deadline else {
                 drop(ChromeError.timeout)
@@ -914,11 +920,11 @@ final class NativeChromeMCP: ObservableObject {
     /// so both send and receive use text; binary frames are also accepted on
     /// receive for robustness.
     private func wsCommand(wsURL: String, method: String, params: [String: Any],
-                           sessionId: String? = nil) async throws -> [String: Any] {
+                           sessionId: String? = nil, cdpSessionId: String? = nil) async throws -> [String: Any] {
         let pool = BrowserWSPool()
         do {
             let result = try await pool.run(wsURL: wsURL, method: method, params: params,
-                                            sessionId: sessionId)
+                                            sessionId: sessionId, cdpSessionId: cdpSessionId)
             await pool.close()
             return result
         } catch {

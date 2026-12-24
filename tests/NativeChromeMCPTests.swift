@@ -110,14 +110,16 @@ struct NativeChromeMCPTests {
 
         let socket = MockSocket()
         let pool = NativeChromeMCP.BrowserWSPool(connect: { _ in socket.connection })
-        let a = Task { try await pool.run(wsURL: "ws://mock", method: "first", params: [:], sessionId: "session") }
+        let a = Task { try await pool.run(wsURL: "ws://mock", method: "first", params: [:], sessionId: "session", cdpSessionId: "cdp-session") }
         let b = Task { try await pool.run(wsURL: "ws://mock", method: "second", params: [:], sessionId: nil) }
         try await wait { socket.state.commands.count == 2 }
         let commands = socket.state.commands
         for command in commands.reversed() { socket.emit(["id": command["id"]!, "result": ["method": command["method"]!]]) }
         let ar = try await a.value; let br = try await b.value
         precondition(ar["method"] as? String == "first" && br["method"] as? String == "second")
-        precondition(commands.contains { $0["sessionId"] as? String == "session" })
+        precondition(commands.contains { command in
+            command["sessionId"] as? String == "cdp-session" && command["cdpSessionId"] == nil
+        })
         let baseline = socket.state.reads
         for _ in 0..<10000 { socket.emit(["method": "Runtime.consoleAPICalled", "params": ["text": "event"]]) }
         try await wait { socket.state.queued == 0 && socket.state.reads >= baseline + 10000 }
