@@ -32,6 +32,39 @@ if [ ! -d "$LAYER1" ] || [ ! -d "$LAYER2" ] || [ ! -d "$LAYER3" ]; then
     exit 1
 fi
 
+# Deploy only to the persistent QA or disposable temporary workspace.
+# The caller supplies a profile name, never a filesystem path.
+DEPLOY_RUNTIME="${DEPLOY_RUNTIME:-}"
+DEPLOY_TARGET=""
+case "$DEPLOY_RUNTIME" in
+    "")
+        ;;
+    qa|temporary)
+        USER_HOME="${HOME:-$(cd ~ && pwd)}"
+        WORKSPACE_ROOT="${LUAN_WS_ROOT:-$USER_HOME/SAPDevelop/luan_ws}"
+        DEPLOY_TARGET="$WORKSPACE_ROOT/$DEPLOY_RUNTIME/runtime"
+        export DEPLOY_TARGET WORKSPACE_ROOT PROJECT_ROOT
+        python3 - <<'PY'
+import os
+import sys
+
+target = os.path.realpath(os.environ["DEPLOY_TARGET"])
+project = os.path.realpath(os.environ["PROJECT_ROOT"])
+if target == project or target.startswith(project + os.sep):
+    print("[build] ERROR: deployment target resolves inside the source tree: " + target, file=sys.stderr)
+    sys.exit(1)
+PY
+        if [ -L "$DEPLOY_TARGET" ]; then
+            echo "[build] ERROR: deployment target must not be a symlink: $DEPLOY_TARGET" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "[build] ERROR: DEPLOY_RUNTIME must be qa or temporary" >&2
+        exit 1
+        ;;
+esac
+
 mkdir -p "$RUNTIME_DIR"
 
 # ---- Stage merged Lua tree (later layers overwrite earlier; Docker COPY semantics) ----
@@ -169,17 +202,10 @@ JS_COUNT="$(find "$RUNTIME_DIR/web" -type f -name '*.js' | wc -l | tr -d ' ')"
 echo "[build] web: $JS_COUNT JS file(s) (plain)"
 echo "[build] done: $LUA_COUNT lua file(s) under runtime/ + runtime/web/ (entry: core.lua)"
 
-# Optional: deploy to workspace runtime/ for local testing
-# Set DEPLOY_RUNTIME e.g. ~/SAPDevelop/luan_ws/runtime
-DEPLOY_RUNTIME="${DEPLOY_RUNTIME:-}"
-if [ -n "$DEPLOY_RUNTIME" ]; then
-    # Remove stale symlink or directory
-    if [ -L "$DEPLOY_RUNTIME" ]; then
-        rm -f "$DEPLOY_RUNTIME"
-    elif [ -d "$DEPLOY_RUNTIME" ]; then
-        rm -rf "$DEPLOY_RUNTIME"
-    fi
-    mkdir -p "$DEPLOY_RUNTIME"
-    rsync -a --delete "$RUNTIME_DIR/" "$DEPLOY_RUNTIME/"
-    echo "[build] deployed → $DEPLOY_RUNTIME"
+# Deploy only after the destination has passed the profile check above.
+if [ -n "$DEPLOY_TARGET" ]; then
+    rm -rf "$DEPLOY_TARGET"
+    mkdir -p "$DEPLOY_TARGET"
+    rsync -a --delete "$RUNTIME_DIR/" "$DEPLOY_TARGET/"
+    echo "[build] deployed → $DEPLOY_TARGET"
 fi

@@ -6,7 +6,7 @@ ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ready-test.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT
 printf '%s\n' "$$" >"$ROOT/cli.pid"
 export READY_TEST_ROOT="$ROOT"
-export TEST_DOCROOT="$ROOT" TEST_RUNTIME="$ROOT/runtime" DERIVED_DATA="$ROOT/derived"
+export TEST_DOCROOT="$ROOT" TEST_RUNTIME="$SCRIPT_DIR/../runtime" DERIVED_DATA="$ROOT/derived"
 export TEST_ADMIN_USER='' TEST_ADMIN_PASSWORD='' TEST_USER_USER='' TEST_USER_PASSWORD=''
 ps() {
     local n=0
@@ -24,7 +24,7 @@ curl() {
     printf '200'
 }
 export -f ps curl
-bash "$SCRIPT_DIR/start_test_app.sh" ready >"$ROOT/ready.out" 2>&1
+bash "$SCRIPT_DIR/../scripts/start_test_app.sh" ready >"$ROOT/ready.out" 2>&1
 grep -q 'ready: PID=' "$ROOT/ready.out"
 [ "$(cat "$ROOT/ps-count")" -eq 2 ]
 printf '%s\n' 'PASS: ready waits through the pre-exec PID window before checking HTTP'
@@ -39,7 +39,7 @@ curl() { printf '%s\n' 'called' >>"$READY_TEST_ROOT/reset-curl"; return 0; }
 export -f curl
 for target in "$ROOT/qa/." "$ROOT/qa/.." "$ROOT/alias/qa" "$ROOT/direct-qa" "$ROOT/qa/subdir" /; do
     if TEST_DOCROOT="$target" RESET_TEST_DOCROOT=1 TEST_ADMIN_USER=fixture TEST_ADMIN_PASSWORD=fixture \
-        bash "$SCRIPT_DIR/start_test_app.sh" prepare >"$ROOT/reset.out" 2>&1; then
+        bash "$SCRIPT_DIR/../scripts/start_test_app.sh" prepare >"$ROOT/reset.out" 2>&1; then
         echo 'FAIL: unsafe reset was accepted' >&2
         exit 1
     fi
@@ -50,7 +50,7 @@ for target in "$ROOT/qa/." "$ROOT/qa/.." "$ROOT/alias/qa" "$ROOT/direct-qa" "$RO
 done
 # A legitimate isolated path passes validation, then the busy-port guard stops it.
 if TEST_DOCROOT="$ROOT/safe-reset" RESET_TEST_DOCROOT=1 TEST_ADMIN_USER=fixture TEST_ADMIN_PASSWORD=fixture \
-    bash "$SCRIPT_DIR/start_test_app.sh" prepare >"$ROOT/reset.out" 2>&1; then
+    bash "$SCRIPT_DIR/../scripts/start_test_app.sh" prepare >"$ROOT/reset.out" 2>&1; then
     echo 'FAIL: busy-port preparation was accepted' >&2
     exit 1
 fi

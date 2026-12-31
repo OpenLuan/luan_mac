@@ -123,7 +123,8 @@ prepare_test_app() {
     if [ "$TEST_RUNTIME" = "$PROJECT_ROOT/runtime" ]; then
         "$SCRIPT_DIR/build_runtime.sh"
     else
-        DEPLOY_RUNTIME="$TEST_RUNTIME" "$SCRIPT_DIR/build_runtime.sh"
+        : "${DEPLOY_RUNTIME:?Set DEPLOY_RUNTIME to qa or temporary}"
+        "$SCRIPT_DIR/build_runtime.sh"
     fi
     echo "prepared: DOCROOT=$TEST_DOCROOT BASE_URL=$BASE_URL"
 }

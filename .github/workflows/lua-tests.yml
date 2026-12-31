@@ -30,10 +30,10 @@ jobs:
       - name: Verify startup guards and native child output handling
         timeout-minutes: 2
         run: |
-          bash scripts/test_run_cli_temp.sh
-          bash scripts/test_ready_test_app.sh
-          bash scripts/test_child_output.sh
-          bash scripts/test_cli_localization.sh
+          bash tests/test_run_cli_temp.sh
+          bash tests/test_ready_test_app.sh
+          bash scripts/test_native.sh child-output
+          bash scripts/test_native.sh cli-localization
           mkdir -p build-startup
           cc -std=c11 -pthread -DNDEBUG -Wall -Wextra -Werror \
             lua-apple/luafan2/tests/fixtures/popen_startup_test.c \

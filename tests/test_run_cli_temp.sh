@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUN_SCRIPT="$SCRIPT_DIR/run_cli_temp.sh"
+RUN_SCRIPT="$SCRIPT_DIR/../scripts/run_cli_temp.sh"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/run-cli-temp-test.XXXXXX")"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
